@@ -9,7 +9,7 @@ use crate::k8s;
 use k8s_openapi::api::{
     apps::v1::{Deployment, DeploymentSpec},
     core::v1::{Container, EnvVar, Namespace, PodSpec, PodTemplateSpec, ServiceAccount},
-    rbac::v1::{PolicyRule, Role, RoleBinding, RoleRef, Subject},
+    rbac::v1::{ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject},
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::api::ObjectMeta;
@@ -108,6 +108,80 @@ fn build_operator_service_account() -> ServiceAccount {
         ..ServiceAccount::default()
     }
 }
+fn operator_labels() -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    labels.insert("app".to_string(), OPERATOR_NAME.to_string());
+    labels.insert(
+        "pgopr.io/operator-version".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+    labels
+}
+
+fn operator_policy_rules() -> Vec<PolicyRule> {
+    vec![
+        PolicyRule {
+            api_groups: Some(vec!["pgopr.io".to_string()]),
+            resources: Some(vec![
+                "pgoprs".to_string(),
+                "pgoprs/status".to_string(),
+                "pgoprs/finalizers".to_string(),
+            ]),
+            verbs: vec![
+                "get".to_string(),
+                "list".to_string(),
+                "watch".to_string(),
+                "patch".to_string(),
+                "update".to_string(),
+            ],
+            ..PolicyRule::default()
+        },
+        PolicyRule {
+            api_groups: Some(vec!["".to_string()]),
+            resources: Some(vec![
+                "pods".to_string(),
+                "services".to_string(),
+                "persistentvolumeclaims".to_string(),
+                "secrets".to_string(),
+                "configmaps".to_string(),
+            ]),
+            verbs: vec![
+                "get".to_string(),
+                "list".to_string(),
+                "watch".to_string(),
+                "create".to_string(),
+                "update".to_string(),
+                "patch".to_string(),
+                "delete".to_string(),
+            ],
+            ..PolicyRule::default()
+        },
+        PolicyRule {
+            api_groups: Some(vec!["apps".to_string()]),
+            resources: Some(vec!["deployments".to_string()]),
+            verbs: vec![
+                "get".to_string(),
+                "list".to_string(),
+                "watch".to_string(),
+                "create".to_string(),
+                "update".to_string(),
+                "patch".to_string(),
+                "delete".to_string(),
+            ],
+            ..PolicyRule::default()
+        },
+    ]
+}
+
+fn operator_subject() -> Subject {
+    Subject {
+        kind: "ServiceAccount".to_string(),
+        name: OPERATOR_NAME.to_string(),
+        namespace: Some(OPERATOR_NAMESPACE.to_string()),
+        ..Subject::default()
+    }
+}
+
 /// Builds a namespaced Role granting the operator permission to manage
 /// resources in the target namespace.
 ///
@@ -119,74 +193,31 @@ fn build_operator_service_account() -> ServiceAccount {
 /// # Arguments
 /// - `target_ns` - Namespace where the operator will watch and manage resources
 fn build_operator_role(target_ns: &str) -> Role {
-    let mut labels = BTreeMap::new();
-    labels.insert("app".to_string(), OPERATOR_NAME.to_string());
-    labels.insert(
-        "pgopr.io/operator-version".to_string(),
-        env!("CARGO_PKG_VERSION").to_string(),
-    );
-
     Role {
         metadata: ObjectMeta {
             name: Some(OPERATOR_NAME.to_string()),
             namespace: Some(target_ns.to_string()),
-            labels: Some(labels),
+            labels: Some(operator_labels()),
             ..ObjectMeta::default()
         },
-        rules: Some(vec![
-            PolicyRule {
-                api_groups: Some(vec!["pgopr.io".to_string()]),
-                resources: Some(vec![
-                    "pgoprs".to_string(),
-                    "pgoprs/status".to_string(),
-                    "pgoprs/finalizers".to_string(),
-                ]),
-                verbs: vec![
-                    "get".to_string(),
-                    "list".to_string(),
-                    "watch".to_string(),
-                    "patch".to_string(),
-                    "update".to_string(),
-                ],
-                ..PolicyRule::default()
-            },
-            PolicyRule {
-                api_groups: Some(vec!["".to_string()]),
-                resources: Some(vec![
-                    "pods".to_string(),
-                    "services".to_string(),
-                    "persistentvolumeclaims".to_string(),
-                    "secrets".to_string(),
-                    "configmaps".to_string(),
-                ]),
-                verbs: vec![
-                    "get".to_string(),
-                    "list".to_string(),
-                    "watch".to_string(),
-                    "create".to_string(),
-                    "update".to_string(),
-                    "patch".to_string(),
-                    "delete".to_string(),
-                ],
-                ..PolicyRule::default()
-            },
-            PolicyRule {
-                api_groups: Some(vec!["apps".to_string()]),
-                resources: Some(vec!["deployments".to_string()]),
-                verbs: vec![
-                    "get".to_string(),
-                    "list".to_string(),
-                    "watch".to_string(),
-                    "create".to_string(),
-                    "update".to_string(),
-                    "patch".to_string(),
-                    "delete".to_string(),
-                ],
-                ..PolicyRule::default()
-            },
-        ]),
+        rules: Some(operator_policy_rules()),
     }
 }
+
+/// Builds a ClusterRole granting the operator permission to manage
+/// resources across all namespaces when `--target-namespace *` is used.
+fn build_operator_cluster_role() -> ClusterRole {
+    ClusterRole {
+        metadata: ObjectMeta {
+            name: Some(OPERATOR_NAME.to_string()),
+            labels: Some(operator_labels()),
+            ..ObjectMeta::default()
+        },
+        rules: Some(operator_policy_rules()),
+        ..ClusterRole::default()
+    }
+}
+
 /// Builds a RoleBinding that connects the operator's ServiceAccount
 /// (in `pgopr-system`) to the operator's Role (in the target namespace).
 ///
@@ -197,18 +228,11 @@ fn build_operator_role(target_ns: &str) -> Role {
 /// # Arguments
 /// - `target_ns` - Namespace where the Role was created
 fn build_operator_role_binding(target_ns: &str) -> RoleBinding {
-    let mut labels = BTreeMap::new();
-    labels.insert("app".to_string(), OPERATOR_NAME.to_string());
-    labels.insert(
-        "pgopr.io/operator-version".to_string(),
-        env!("CARGO_PKG_VERSION").to_string(),
-    );
-
     RoleBinding {
         metadata: ObjectMeta {
             name: Some(OPERATOR_NAME.to_string()),
             namespace: Some(target_ns.to_string()),
-            labels: Some(labels),
+            labels: Some(operator_labels()),
             ..ObjectMeta::default()
         },
         role_ref: RoleRef {
@@ -216,12 +240,25 @@ fn build_operator_role_binding(target_ns: &str) -> RoleBinding {
             kind: "Role".to_string(),
             name: OPERATOR_NAME.to_string(),
         },
-        subjects: Some(vec![Subject {
-            kind: "ServiceAccount".to_string(),
+        subjects: Some(vec![operator_subject()]),
+    }
+}
+
+/// Builds a ClusterRoleBinding connecting the operator's ServiceAccount
+/// (in `pgopr-system`) to its cluster-wide ClusterRole.
+fn build_operator_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        metadata: ObjectMeta {
+            name: Some(OPERATOR_NAME.to_string()),
+            labels: Some(operator_labels()),
+            ..ObjectMeta::default()
+        },
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_string(),
+            kind: "ClusterRole".to_string(),
             name: OPERATOR_NAME.to_string(),
-            namespace: Some(OPERATOR_NAMESPACE.to_string()),
-            ..Subject::default()
-        }]),
+        },
+        subjects: Some(vec![operator_subject()]),
     }
 }
 /// Builds the Deployment object for the operator controller Pod.
@@ -325,6 +362,8 @@ pub async fn handle_deploy(
 ) -> Result<(), DeployError> {
     super::print_header();
 
+    let cluster_wide = target_ns == "*";
+
     if dry_run {
         // Serialize each resource to YAML and print
         let crd = crate::crd::v1::pgopr::crd();
@@ -333,10 +372,17 @@ pub async fn handle_deploy(
         println!("---\n{}", serde_yaml::to_string(&ns).unwrap());
         let sa = build_operator_service_account();
         println!("---\n{}", serde_yaml::to_string(&sa).unwrap());
-        let role = build_operator_role(target_ns);
-        println!("---\n{}", serde_yaml::to_string(&role).unwrap());
-        let rb = build_operator_role_binding(target_ns);
-        println!("---\n{}", serde_yaml::to_string(&rb).unwrap());
+        if cluster_wide {
+            let cluster_role = build_operator_cluster_role();
+            println!("---\n{}", serde_yaml::to_string(&cluster_role).unwrap());
+            let cluster_rb = build_operator_cluster_role_binding();
+            println!("---\n{}", serde_yaml::to_string(&cluster_rb).unwrap());
+        } else {
+            let role = build_operator_role(target_ns);
+            println!("---\n{}", serde_yaml::to_string(&role).unwrap());
+            let rb = build_operator_role_binding(target_ns);
+            println!("---\n{}", serde_yaml::to_string(&rb).unwrap());
+        }
         let deploy = build_operator_deployment(image, target_ns);
         println!("---\n{}", serde_yaml::to_string(&deploy).unwrap());
         return Ok(());
@@ -383,37 +429,68 @@ pub async fn handle_deploy(
             source: Box::new(source),
         })?;
 
-    // 4. Role
-    let role_api: Api<Role> = Api::namespaced(client.clone(), target_ns);
-    let role = build_operator_role(target_ns);
-    role_api
-        .patch(
-            OPERATOR_NAME,
-            &PatchParams::apply("pgopr-deploy-manager"),
-            &Patch::Apply(&role),
-        )
-        .await
-        .map_err(|source| DeployError::Api {
-            operation: "apply".to_string(),
-            resource: format!("Role {}/{}", target_ns, OPERATOR_NAME),
-            source: Box::new(source),
-        })?;
+    // 4 & 5. RBAC (ClusterRole/ClusterRoleBinding for `*`, Role/RoleBinding otherwise)
+    if cluster_wide {
+        let cluster_role_api: Api<ClusterRole> = Api::all(client.clone());
+        let cluster_role = build_operator_cluster_role();
+        cluster_role_api
+            .patch(
+                OPERATOR_NAME,
+                &PatchParams::apply("pgopr-deploy-manager"),
+                &Patch::Apply(&cluster_role),
+            )
+            .await
+            .map_err(|source| DeployError::Api {
+                operation: "apply".to_string(),
+                resource: format!("ClusterRole {}", OPERATOR_NAME),
+                source: Box::new(source),
+            })?;
 
-    // 5. RoleBinding
-    let rb_api: Api<RoleBinding> = Api::namespaced(client.clone(), target_ns);
-    let rb = build_operator_role_binding(target_ns);
-    rb_api
-        .patch(
-            OPERATOR_NAME,
-            &PatchParams::apply("pgopr-deploy-manager"),
-            &Patch::Apply(&rb),
-        )
-        .await
-        .map_err(|source| DeployError::Api {
-            operation: "apply".to_string(),
-            resource: format!("RoleBinding {}/{}", target_ns, OPERATOR_NAME),
-            source: Box::new(source),
-        })?;
+        let cluster_rb_api: Api<ClusterRoleBinding> = Api::all(client.clone());
+        let cluster_rb = build_operator_cluster_role_binding();
+        cluster_rb_api
+            .patch(
+                OPERATOR_NAME,
+                &PatchParams::apply("pgopr-deploy-manager"),
+                &Patch::Apply(&cluster_rb),
+            )
+            .await
+            .map_err(|source| DeployError::Api {
+                operation: "apply".to_string(),
+                resource: format!("ClusterRoleBinding {}", OPERATOR_NAME),
+                source: Box::new(source),
+            })?;
+    } else {
+        let role_api: Api<Role> = Api::namespaced(client.clone(), target_ns);
+        let role = build_operator_role(target_ns);
+        role_api
+            .patch(
+                OPERATOR_NAME,
+                &PatchParams::apply("pgopr-deploy-manager"),
+                &Patch::Apply(&role),
+            )
+            .await
+            .map_err(|source| DeployError::Api {
+                operation: "apply".to_string(),
+                resource: format!("Role {}/{}", target_ns, OPERATOR_NAME),
+                source: Box::new(source),
+            })?;
+
+        let rb_api: Api<RoleBinding> = Api::namespaced(client.clone(), target_ns);
+        let rb = build_operator_role_binding(target_ns);
+        rb_api
+            .patch(
+                OPERATOR_NAME,
+                &PatchParams::apply("pgopr-deploy-manager"),
+                &Patch::Apply(&rb),
+            )
+            .await
+            .map_err(|source| DeployError::Api {
+                operation: "apply".to_string(),
+                resource: format!("RoleBinding {}/{}", target_ns, OPERATOR_NAME),
+                source: Box::new(source),
+            })?;
+    }
 
     // 6. Deployment
     let deploy_api: Api<Deployment> = Api::namespaced(client.clone(), OPERATOR_NAMESPACE);
@@ -481,13 +558,20 @@ pub async fn handle_undeploy(
 ) -> Result<(), DeployError> {
     super::print_header();
 
+    let cluster_wide = target_ns == "*";
+
     if dry_run {
         println!(
             "Would delete Deployment {}/{}",
             OPERATOR_NAMESPACE, OPERATOR_NAME
         );
-        println!("Would delete RoleBinding {}/{}", target_ns, OPERATOR_NAME);
-        println!("Would delete Role {}/{}", target_ns, OPERATOR_NAME);
+        if cluster_wide {
+            println!("Would delete ClusterRoleBinding {}", OPERATOR_NAME);
+            println!("Would delete ClusterRole {}", OPERATOR_NAME);
+        } else {
+            println!("Would delete RoleBinding {}/{}", target_ns, OPERATOR_NAME);
+            println!("Would delete Role {}/{}", target_ns, OPERATOR_NAME);
+        }
         println!(
             "Would delete ServiceAccount {}/{}",
             OPERATOR_NAMESPACE, OPERATOR_NAME
@@ -517,34 +601,67 @@ pub async fn handle_undeploy(
         }
     }
 
-    // 2. Delete RoleBinding
-    let rb_api: Api<RoleBinding> = Api::namespaced(client.clone(), target_ns);
-    match rb_api.delete(OPERATOR_NAME, &DeleteParams::default()).await {
-        Ok(_) => info!("deleted RoleBinding"),
-        Err(kube::Error::Api(e)) if e.code == 404 => {}
-        Err(source) => {
-            return Err(DeployError::Api {
-                operation: "delete".to_string(),
-                resource: format!("RoleBinding {}/{}", target_ns, OPERATOR_NAME),
-                source: Box::new(source),
-            });
+    // 2 & 3. Delete RBAC
+    if cluster_wide {
+        let cluster_rb_api: Api<ClusterRoleBinding> = Api::all(client.clone());
+        match cluster_rb_api
+            .delete(OPERATOR_NAME, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => info!("deleted ClusterRoleBinding"),
+            Err(kube::Error::Api(e)) if e.code == 404 => {}
+            Err(source) => {
+                return Err(DeployError::Api {
+                    operation: "delete".to_string(),
+                    resource: format!("ClusterRoleBinding {}", OPERATOR_NAME),
+                    source: Box::new(source),
+                });
+            }
         }
-    }
 
-    // 3. Delete Role
-    let role_api: Api<Role> = Api::namespaced(client.clone(), target_ns);
-    match role_api
-        .delete(OPERATOR_NAME, &DeleteParams::default())
-        .await
-    {
-        Ok(_) => info!("deleted Role"),
-        Err(kube::Error::Api(e)) if e.code == 404 => {}
-        Err(source) => {
-            return Err(DeployError::Api {
-                operation: "delete".to_string(),
-                resource: format!("Role {}/{}", target_ns, OPERATOR_NAME),
-                source: Box::new(source),
-            });
+        let cluster_role_api: Api<ClusterRole> = Api::all(client.clone());
+        match cluster_role_api
+            .delete(OPERATOR_NAME, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => info!("deleted ClusterRole"),
+            Err(kube::Error::Api(e)) if e.code == 404 => {}
+            Err(source) => {
+                return Err(DeployError::Api {
+                    operation: "delete".to_string(),
+                    resource: format!("ClusterRole {}", OPERATOR_NAME),
+                    source: Box::new(source),
+                });
+            }
+        }
+    } else {
+        let rb_api: Api<RoleBinding> = Api::namespaced(client.clone(), target_ns);
+        match rb_api.delete(OPERATOR_NAME, &DeleteParams::default()).await {
+            Ok(_) => info!("deleted RoleBinding"),
+            Err(kube::Error::Api(e)) if e.code == 404 => {}
+            Err(source) => {
+                return Err(DeployError::Api {
+                    operation: "delete".to_string(),
+                    resource: format!("RoleBinding {}/{}", target_ns, OPERATOR_NAME),
+                    source: Box::new(source),
+                });
+            }
+        }
+
+        let role_api: Api<Role> = Api::namespaced(client.clone(), target_ns);
+        match role_api
+            .delete(OPERATOR_NAME, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => info!("deleted Role"),
+            Err(kube::Error::Api(e)) if e.code == 404 => {}
+            Err(source) => {
+                return Err(DeployError::Api {
+                    operation: "delete".to_string(),
+                    resource: format!("Role {}/{}", target_ns, OPERATOR_NAME),
+                    source: Box::new(source),
+                });
+            }
         }
     }
 
@@ -731,6 +848,9 @@ mod tests {
     async fn test_handle_deploy_dry_run() {
         let res = handle_deploy("my-image:latest", "test-ns", true, false).await;
         assert!(res.is_ok());
+
+        let res_all = handle_deploy("my-image:latest", "*", true, false).await;
+        assert!(res_all.is_ok());
     }
 
     #[tokio::test]
@@ -740,5 +860,26 @@ mod tests {
 
         let res_delete_ns = handle_undeploy("test-ns", true, true).await;
         assert!(res_delete_ns.is_ok());
+
+        let res_all = handle_undeploy("*", true, false).await;
+        assert!(res_all.is_ok());
+    }
+
+    #[test]
+    fn test_build_operator_cluster_role_and_binding() {
+        let cluster_role = build_operator_cluster_role();
+        assert_eq!(cluster_role.metadata.name.as_deref(), Some(OPERATOR_NAME));
+        assert!(cluster_role.metadata.namespace.is_none());
+        assert_eq!(cluster_role.rules.as_ref().map(Vec::len), Some(3));
+
+        let cluster_rb = build_operator_cluster_role_binding();
+        assert_eq!(cluster_rb.metadata.name.as_deref(), Some(OPERATOR_NAME));
+        assert!(cluster_rb.metadata.namespace.is_none());
+        assert_eq!(cluster_rb.role_ref.kind, "ClusterRole");
+        assert_eq!(cluster_rb.role_ref.name, OPERATOR_NAME);
+        let subjects = cluster_rb.subjects.unwrap();
+        assert_eq!(subjects.len(), 1);
+        assert_eq!(subjects[0].kind, "ServiceAccount");
+        assert_eq!(subjects[0].namespace.as_deref(), Some(OPERATOR_NAMESPACE));
     }
 }
