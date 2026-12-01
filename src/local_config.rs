@@ -11,9 +11,11 @@ use figment::{
     Figment,
     providers::{Format, Toml},
 };
+use log::error;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::process;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LocalConfig {
@@ -56,15 +58,16 @@ pub fn get_config_path() -> Option<PathBuf> {
 }
 
 pub fn load_config() -> LocalConfig {
-    get_config_path()
-        .filter(|path| path.exists())
-        .and_then(|path| {
-            Figment::new()
-                .merge(Toml::file(&path))
-                .extract::<LocalConfig>()
-                .ok()
-        })
-        .unwrap_or_default()
+    match get_config_path().filter(|path| path.exists()) {
+        Some(path) => Figment::new()
+            .merge(Toml::file(&path))
+            .extract::<LocalConfig>()
+            .unwrap_or_else(|e| {
+                error!("Invalid configuration file {}: {}", path.display(), e);
+                process::exit(1);
+            }),
+        None => LocalConfig::default(),
+    }
 }
 
 pub fn save_config(config: &LocalConfig) -> Result<(), String> {
