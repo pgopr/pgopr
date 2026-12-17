@@ -53,8 +53,34 @@ impl Cluster {
             return Ok(());
         }
 
+        if pgopr.spec.storage == 0 {
+            let status = status::invalid_spec(&pgopr, "storage must be positive".to_string());
+            self.patch_status(&topology, status).await?;
+            return Ok(());
+        }
+
+        if pgopr
+            .spec
+            .pgmoneta
+            .as_ref()
+            .is_some_and(|m| m.storage == Some(0))
+        {
+            let status =
+                status::invalid_spec(&pgopr, "pgmoneta storage must be positive".to_string());
+            self.patch_status(&topology, status).await?;
+            return Ok(());
+        }
+
         let config_info = if let Some(config) = &pgopr.spec.config {
-            Some(config::sync_config(&self.manager, &pgopr, config).await?)
+            match config::sync_config(&self.manager, &pgopr, config).await {
+                Ok(info) => Some(info),
+                Err(err @ Error::UserInputError(_)) => {
+                    let status = status::invalid_spec(&pgopr, err.to_string());
+                    self.patch_status(&topology, status).await?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };
@@ -368,5 +394,198 @@ impl Cluster {
             .delete::<Deployment>(&topology.pgexporter_mon_name(), topology.namespace())
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crd::v1::{PgMonetaSpec, PgOprSpec};
+    use kube::core::ObjectMeta;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    async fn spawn_mock_k8s() -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let raw_path = parts.next().unwrap_or("");
+                    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+
+                    let body_str = if let Some(idx) = req_str.find("\r\n\r\n") {
+                        req_str[idx + 4..].to_string()
+                    } else {
+                        String::new()
+                    };
+
+                    recorded.lock().unwrap().push(RecordedRequest {
+                        method,
+                        path: path.clone(),
+                        body: body_str,
+                    });
+
+                    let resp_body = if path.ends_with("/status") {
+                        r#"{"kind":"pgopr","apiVersion":"pgopr.io/v1","metadata":{"name":"testcluster","namespace":"default"},"spec":{"storage":5},"status":{"phase":"Failed"}}"#
+                    } else {
+                        r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Success"}"#
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), requests)
+    }
+
+    fn test_resource(spec: PgOprSpec) -> Arc<pgopr> {
+        Arc::new(pgopr {
+            metadata: ObjectMeta {
+                name: Some("testcluster".to_string()),
+                namespace: Some("default".to_string()),
+                uid: Some("uid-1".to_string()),
+                ..Default::default()
+            },
+            spec,
+            status: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_state_sets_invalid_spec_when_storage_is_zero() {
+        let (url, requests) = spawn_mock_k8s().await;
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let cluster = Cluster::new(client);
+        let resource = test_resource(PgOprSpec {
+            version: None,
+            storage: 0,
+            replicas: None,
+            resources: None,
+            config: None,
+            pgmoneta: None,
+            pgexporter: None,
+        });
+
+        cluster.reconcile_state(resource).await.unwrap();
+
+        let reqs = requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1, "expected only status patch, got: {reqs:?}");
+        assert_eq!(reqs[0].method, "PATCH");
+        assert!(reqs[0].path.ends_with("/status"));
+        assert!(reqs[0].body.contains("Failed"));
+        assert!(reqs[0].body.contains("InvalidSpec"));
+        assert!(reqs[0].body.contains("storage must be positive"));
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_state_sets_invalid_spec_when_pgmoneta_storage_is_zero() {
+        let (url, requests) = spawn_mock_k8s().await;
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let cluster = Cluster::new(client);
+        let resource = test_resource(PgOprSpec {
+            version: None,
+            storage: 5,
+            replicas: None,
+            resources: None,
+            config: None,
+            pgmoneta: Some(PgMonetaSpec { storage: Some(0) }),
+            pgexporter: None,
+        });
+
+        cluster.reconcile_state(resource).await.unwrap();
+
+        let reqs = requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1, "expected only status patch, got: {reqs:?}");
+        assert_eq!(reqs[0].method, "PATCH");
+        assert!(reqs[0].path.ends_with("/status"));
+        assert!(reqs[0].body.contains("Failed"));
+        assert!(reqs[0].body.contains("InvalidSpec"));
+        assert!(reqs[0].body.contains("pgmoneta storage must be positive"));
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_state_sets_invalid_spec_when_config_is_invalid() {
+        let (url, requests) = spawn_mock_k8s().await;
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let cluster = Cluster::new(client);
+        let resource = test_resource(PgOprSpec {
+            version: None,
+            storage: 5,
+            replicas: None,
+            resources: None,
+            config: Some(BTreeMap::from([(String::new(), "on".to_string())])),
+            pgmoneta: None,
+            pgexporter: None,
+        });
+
+        cluster.reconcile_state(resource).await.unwrap();
+
+        let reqs = requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1, "expected only status patch, got: {reqs:?}");
+        assert_eq!(reqs[0].method, "PATCH");
+        assert!(reqs[0].path.ends_with("/status"));
+        assert!(reqs[0].body.contains("Failed"));
+        assert!(reqs[0].body.contains("InvalidSpec"));
+        assert!(reqs[0].body.contains("Invalid PostgreSQL config key"));
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_state_sets_invalid_spec_when_version_is_unsupported() {
+        let (url, requests) = spawn_mock_k8s().await;
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let cluster = Cluster::new(client);
+        let resource = test_resource(PgOprSpec {
+            version: Some("17".to_string()),
+            storage: 5,
+            replicas: None,
+            resources: None,
+            config: None,
+            pgmoneta: None,
+            pgexporter: None,
+        });
+
+        cluster.reconcile_state(resource).await.unwrap();
+
+        let reqs = requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1, "expected only status patch, got: {reqs:?}");
+        assert_eq!(reqs[0].method, "PATCH");
+        assert!(reqs[0].path.ends_with("/status"));
+        assert!(reqs[0].body.contains("Failed"));
+        assert!(reqs[0].body.contains("InvalidSpec"));
+        assert!(reqs[0].body.contains("Unsupported PostgreSQL version: 17"));
     }
 }

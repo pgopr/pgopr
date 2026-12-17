@@ -382,7 +382,7 @@ pub async fn handle_provision_replica() {
     .await
     {
         Ok(current) => {
-            let replicas = current.spec.replicas.unwrap_or(0) + 1;
+            let replicas = current.spec.replicas.unwrap_or(0).saturating_add(1);
             if let Err(err) = patch_replicas(
                 client,
                 &local_cfg.cluster_name,

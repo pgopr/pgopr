@@ -30,6 +30,10 @@ pub async fn handle_config(sub_matches: &ArgMatches) {
                 "namespace" => config.namespace = value.clone(),
                 "default_storage" => {
                     if let Ok(val) = value.parse::<u32>() {
+                        if val == 0 {
+                            error!("default_storage must be positive: {}", value);
+                            return;
+                        }
                         config.default_storage = val;
                     } else {
                         error!("Invalid value for default_storage: {}", value);
@@ -38,6 +42,10 @@ pub async fn handle_config(sub_matches: &ArgMatches) {
                 }
                 "default_pgmoneta_storage" => {
                     if let Ok(val) = value.parse::<u32>() {
+                        if val == 0 {
+                            error!("default_pgmoneta_storage must be positive: {}", value);
+                            return;
+                        }
                         config.default_pgmoneta_storage = val;
                     } else {
                         error!("Invalid value for default_pgmoneta_storage: {}", value);
