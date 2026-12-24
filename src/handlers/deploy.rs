@@ -9,7 +9,7 @@ use crate::k8s;
 use k8s_openapi::api::{
     apps::v1::{Deployment, DeploymentSpec},
     core::v1::{Container, EnvVar, Namespace, PodSpec, PodTemplateSpec, ServiceAccount},
-    rbac::v1::{PolicyRule, Role, RoleBinding, RoleRef, Subject},
+    rbac::v1::{ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef, Subject},
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use kube::api::ObjectMeta;
@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 
 const OPERATOR_NAME: &str = "pgopr-operator";
 const OPERATOR_NAMESPACE: &str = "pgopr-system";
+/// Name of the ClusterRole and ClusterRoleBinding for PersistentVolumes.
+const OPERATOR_PV_ROLE_NAME: &str = "pgopr-operator-persistentvolumes";
 /// Seconds to wait for the operator Deployment to become ready (`--wait`).
 const OPERATOR_READY_TIMEOUT_SECS: u64 = 120;
 
@@ -224,6 +226,68 @@ fn build_operator_role_binding(target_ns: &str) -> RoleBinding {
         }]),
     }
 }
+/// Builds a ClusterRole granting the operator permission to manage
+/// PersistentVolumes.
+///
+/// PersistentVolumes are cluster-scoped, so the namespaced Role can't grant
+/// access to them.
+fn build_operator_pv_cluster_role() -> ClusterRole {
+    let mut labels = BTreeMap::new();
+    labels.insert("app".to_string(), OPERATOR_NAME.to_string());
+    labels.insert(
+        "pgopr.io/operator-version".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+
+    ClusterRole {
+        metadata: ObjectMeta {
+            name: Some(OPERATOR_PV_ROLE_NAME.to_string()),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        rules: Some(vec![PolicyRule {
+            api_groups: Some(vec!["".to_string()]),
+            resources: Some(vec!["persistentvolumes".to_string()]),
+            verbs: vec![
+                "list".to_string(),
+                "create".to_string(),
+                "patch".to_string(),
+                "delete".to_string(),
+            ],
+            ..PolicyRule::default()
+        }]),
+        ..ClusterRole::default()
+    }
+}
+/// Builds a ClusterRoleBinding that connects the operator's ServiceAccount
+/// to the PersistentVolume ClusterRole.
+fn build_operator_pv_cluster_role_binding() -> ClusterRoleBinding {
+    let mut labels = BTreeMap::new();
+    labels.insert("app".to_string(), OPERATOR_NAME.to_string());
+    labels.insert(
+        "pgopr.io/operator-version".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
+
+    ClusterRoleBinding {
+        metadata: ObjectMeta {
+            name: Some(OPERATOR_PV_ROLE_NAME.to_string()),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_string(),
+            kind: "ClusterRole".to_string(),
+            name: OPERATOR_PV_ROLE_NAME.to_string(),
+        },
+        subjects: Some(vec![Subject {
+            kind: "ServiceAccount".to_string(),
+            name: OPERATOR_NAME.to_string(),
+            namespace: Some(OPERATOR_NAMESPACE.to_string()),
+            ..Subject::default()
+        }]),
+    }
+}
 /// Builds the Deployment object for the operator controller Pod.
 ///
 /// The Deployment runs one replica of the operator binary with no open ports
@@ -310,7 +374,7 @@ fn build_operator_deployment(image: &str, target_ns: &str) -> Deployment {
 /// Deploys the operator control plane into the cluster.
 ///
 /// Creates or updates: CRD, Namespace, ServiceAccount, Role, RoleBinding,
-/// and Deployment. All resources are applied via Server-Side Apply.
+/// ClusterRole, ClusterRoleBinding, and Deployment. All resources are applied via Server-Side Apply.
 ///
 /// # Arguments
 /// - `image` - Container image for the operator
@@ -337,6 +401,10 @@ pub async fn handle_deploy(
         println!("---\n{}", serde_yaml::to_string(&role).unwrap());
         let rb = build_operator_role_binding(target_ns);
         println!("---\n{}", serde_yaml::to_string(&rb).unwrap());
+        let cluster_role = build_operator_pv_cluster_role();
+        println!("---\n{}", serde_yaml::to_string(&cluster_role).unwrap());
+        let crb = build_operator_pv_cluster_role_binding();
+        println!("---\n{}", serde_yaml::to_string(&crb).unwrap());
         let deploy = build_operator_deployment(image, target_ns);
         println!("---\n{}", serde_yaml::to_string(&deploy).unwrap());
         return Ok(());
@@ -415,7 +483,39 @@ pub async fn handle_deploy(
             source: Box::new(source),
         })?;
 
-    // 6. Deployment
+    // 6. ClusterRole
+    let cluster_role_api: Api<ClusterRole> = Api::all(client.clone());
+    let cluster_role = build_operator_pv_cluster_role();
+    cluster_role_api
+        .patch(
+            OPERATOR_PV_ROLE_NAME,
+            &PatchParams::apply("pgopr-deploy-manager"),
+            &Patch::Apply(&cluster_role),
+        )
+        .await
+        .map_err(|source| DeployError::Api {
+            operation: "apply".to_string(),
+            resource: format!("ClusterRole {}", OPERATOR_PV_ROLE_NAME),
+            source: Box::new(source),
+        })?;
+
+    // 7. ClusterRoleBinding
+    let crb_api: Api<ClusterRoleBinding> = Api::all(client.clone());
+    let crb = build_operator_pv_cluster_role_binding();
+    crb_api
+        .patch(
+            OPERATOR_PV_ROLE_NAME,
+            &PatchParams::apply("pgopr-deploy-manager"),
+            &Patch::Apply(&crb),
+        )
+        .await
+        .map_err(|source| DeployError::Api {
+            operation: "apply".to_string(),
+            resource: format!("ClusterRoleBinding {}", OPERATOR_PV_ROLE_NAME),
+            source: Box::new(source),
+        })?;
+
+    // 8. Deployment
     let deploy_api: Api<Deployment> = Api::namespaced(client.clone(), OPERATOR_NAMESPACE);
     let deploy = build_operator_deployment(image, target_ns);
     deploy_api
@@ -464,8 +564,8 @@ pub async fn handle_deploy(
 
 /// Removes the operator control plane from the cluster.
 ///
-/// Deletes: Deployment, RoleBinding, Role, ServiceAccount. Optionally
-/// deletes the `pgopr-system` Namespace. The CRD and all PgOpr resources
+/// Deletes: Deployment, ClusterRoleBinding, ClusterRole, RoleBinding, Role,
+/// ServiceAccount. Optionally deletes the `pgopr-system` Namespace. The CRD and all PgOpr resources
 /// (and their running databases) are left intact.
 ///
 /// A `404 Not Found` during deletion is treated as success (already gone).
@@ -486,6 +586,8 @@ pub async fn handle_undeploy(
             "Would delete Deployment {}/{}",
             OPERATOR_NAMESPACE, OPERATOR_NAME
         );
+        println!("Would delete ClusterRoleBinding {}", OPERATOR_PV_ROLE_NAME);
+        println!("Would delete ClusterRole {}", OPERATOR_PV_ROLE_NAME);
         println!("Would delete RoleBinding {}/{}", target_ns, OPERATOR_NAME);
         println!("Would delete Role {}/{}", target_ns, OPERATOR_NAME);
         println!(
@@ -517,7 +619,41 @@ pub async fn handle_undeploy(
         }
     }
 
-    // 2. Delete RoleBinding
+    // 2. Delete ClusterRoleBinding
+    let crb_api: Api<ClusterRoleBinding> = Api::all(client.clone());
+    match crb_api
+        .delete(OPERATOR_PV_ROLE_NAME, &DeleteParams::default())
+        .await
+    {
+        Ok(_) => info!("deleted ClusterRoleBinding"),
+        Err(kube::Error::Api(e)) if e.code == 404 => {}
+        Err(source) => {
+            return Err(DeployError::Api {
+                operation: "delete".to_string(),
+                resource: format!("ClusterRoleBinding {}", OPERATOR_PV_ROLE_NAME),
+                source: Box::new(source),
+            });
+        }
+    }
+
+    // 3. Delete ClusterRole
+    let cluster_role_api: Api<ClusterRole> = Api::all(client.clone());
+    match cluster_role_api
+        .delete(OPERATOR_PV_ROLE_NAME, &DeleteParams::default())
+        .await
+    {
+        Ok(_) => info!("deleted ClusterRole"),
+        Err(kube::Error::Api(e)) if e.code == 404 => {}
+        Err(source) => {
+            return Err(DeployError::Api {
+                operation: "delete".to_string(),
+                resource: format!("ClusterRole {}", OPERATOR_PV_ROLE_NAME),
+                source: Box::new(source),
+            });
+        }
+    }
+
+    // 4. Delete RoleBinding
     let rb_api: Api<RoleBinding> = Api::namespaced(client.clone(), target_ns);
     match rb_api.delete(OPERATOR_NAME, &DeleteParams::default()).await {
         Ok(_) => info!("deleted RoleBinding"),
@@ -531,7 +667,7 @@ pub async fn handle_undeploy(
         }
     }
 
-    // 3. Delete Role
+    // 5. Delete Role
     let role_api: Api<Role> = Api::namespaced(client.clone(), target_ns);
     match role_api
         .delete(OPERATOR_NAME, &DeleteParams::default())
@@ -548,7 +684,7 @@ pub async fn handle_undeploy(
         }
     }
 
-    // 4. Delete ServiceAccount
+    // 6. Delete ServiceAccount
     let sa_api: Api<ServiceAccount> = Api::namespaced(client.clone(), OPERATOR_NAMESPACE);
     match sa_api.delete(OPERATOR_NAME, &DeleteParams::default()).await {
         Ok(_) => info!("deleted ServiceAccount"),
@@ -562,7 +698,7 @@ pub async fn handle_undeploy(
         }
     }
 
-    // 5. Delete Namespace (optional)
+    // 7. Delete Namespace (optional)
     if delete_ns {
         let ns_api: Api<Namespace> = Api::all(client);
         match ns_api
@@ -628,6 +764,25 @@ mod tests {
         assert_eq!(rb.metadata.namespace.as_deref(), Some("test-ns"));
         assert_eq!(rb.role_ref.name, "pgopr-operator");
         let subject = &rb.subjects.unwrap()[0];
+        assert_eq!(subject.namespace.as_deref(), Some("pgopr-system"));
+    }
+
+    #[test]
+    fn test_build_operator_pv_cluster_role_and_binding() {
+        let role = build_operator_pv_cluster_role();
+        let rules = role.rules.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].resources.as_ref().unwrap(),
+            &vec!["persistentvolumes".to_string()]
+        );
+        assert_eq!(rules[0].verbs, ["list", "create", "patch", "delete"]);
+
+        let crb = build_operator_pv_cluster_role_binding();
+        assert_eq!(crb.role_ref.kind, "ClusterRole");
+        assert_eq!(Some(crb.role_ref.name), role.metadata.name);
+        let subject = &crb.subjects.unwrap()[0];
+        assert_eq!(subject.name, "pgopr-operator");
         assert_eq!(subject.namespace.as_deref(), Some("pgopr-system"));
     }
 
