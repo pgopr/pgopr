@@ -33,8 +33,8 @@ fn prompt_u32(label: &str, default: u32) -> u32 {
             return default;
         }
         match trimmed.parse::<u32>() {
-            Ok(val) => return val,
-            Err(_) => println!("Invalid number, try again"),
+            Ok(val) if val > 0 => return val,
+            _ => println!("Invalid number, try again"),
         }
     }
 }
